@@ -1987,9 +1987,16 @@ static void NewSDT( output_t *p_output )
         return;
     }
 
+    uint16_t i_desclength = sdtn_get_desclength(p_current_service);
+    if ( i_desclength > SDTN_MAX_DESCLENGTH ) {
+        msg_Warn( NULL, "SDT service %hu descriptors too long (%u), dropping",
+                p_output->config.i_sid, i_desclength );
+        return;
+    }
+
     p = p_output->p_sdt_section = psi_allocate();
     sdt_init( p, true );
-    sdt_set_length( p, PSI_MAX_SIZE );
+    sdt_set_length( p, SDT_MAX_LENGTH );
     sdt_set_tsid( p, p_output->i_tsid );
     psi_set_version( p, p_output->i_sdt_version );
     psi_set_current( p );
@@ -2022,16 +2029,18 @@ static void NewSDT( output_t *p_output )
 
     sdtn_set_running( p_service, sdtn_get_running(p_current_service) );
     /* Do not set free_ca */
-    sdtn_set_desclength( p_service, sdtn_get_desclength(p_current_service) );
+    sdtn_set_desclength( p_service, i_desclength );
 
+    int i_total_desc_len = 0;
     if ( !p_output->config.provider_name.i &&
          !p_output->config.service_name.i ) {
         /* Copy all descriptors unchanged */
         memcpy( descs_get_desc( sdtn_get_descs(p_service), 0 ),
                 descs_get_desc( sdtn_get_descs(p_current_service), 0 ),
-                sdtn_get_desclength(p_current_service) );
+                i_desclength );
+        i_total_desc_len = i_desclength;
     } else {
-        int j = 0, i_total_desc_len = 0;
+        int j = 0;
         uint8_t *p_desc;
         uint8_t *p_new_desc = descs_get_desc( sdtn_get_descs(p_service), 0 );
         while ( (p_desc = descs_get_desc( sdtn_get_descs( p_current_service ), j++ )) != NULL )
@@ -2040,34 +2049,46 @@ static void NewSDT( output_t *p_output )
             if ( desc_get_tag( p_desc ) == 0x48 && desc48_validate( p_desc ) )
             {
                 uint8_t i_old_provider_len, i_old_service_len;
-                uint8_t i_new_desc_len = 3; /* 1 byte - type, 1 byte provider_len, 1 byte service_len */
+                int i_new_desc_len = 3; /* 1 byte - type, 1 byte provider_len, 1 byte service_len */
                 const uint8_t *p_old_provider = desc48_get_provider( p_desc, &i_old_provider_len );
                 const uint8_t *p_old_service = desc48_get_service( p_desc, &i_old_service_len );
+
+                if ( p_output->config.provider_name.i )
+                    i_new_desc_len += p_output->config.provider_name.i;
+                else
+                    i_new_desc_len += i_old_provider_len;
+
+                if ( p_output->config.service_name.i )
+                    i_new_desc_len += p_output->config.service_name.i;
+                else
+                    i_new_desc_len += i_old_service_len;
+
+                if ( i_new_desc_len > 255 ||
+                    i_total_desc_len + DESC_HEADER_SIZE + i_new_desc_len > SDTN_MAX_DESCLENGTH )
+                {
+                    msg_Warn(NULL, "SDT descriptor too long (%d), dropping",
+                             i_new_desc_len);
+                    break;
+                }
 
                 desc48_init( p_new_desc );
                 desc48_set_type( p_new_desc, desc48_get_type( p_desc ) );
 
-                if ( p_output->config.provider_name.i ) {
+                if ( p_output->config.provider_name.i )
                     desc48_set_provider( p_new_desc,
                             p_output->config.provider_name.p,
                             p_output->config.provider_name.i );
-                    i_new_desc_len += p_output->config.provider_name.i;
-                } else {
+                else
                     desc48_set_provider( p_new_desc, p_old_provider,
                             i_old_provider_len );
-                    i_new_desc_len += i_old_provider_len;
-                }
 
-                if ( p_output->config.service_name.i ) {
+                if ( p_output->config.service_name.i )
                     desc48_set_service( p_new_desc,
                             p_output->config.service_name.p,
                             p_output->config.service_name.i );
-                    i_new_desc_len += p_output->config.service_name.i;
-                } else {
+                else
                     desc48_set_service( p_new_desc, p_old_service,
                             i_old_service_len );
-                    i_new_desc_len += i_old_service_len;
-                }
 
                 desc_set_length( p_new_desc, i_new_desc_len );
                 i_total_desc_len += DESC_HEADER_SIZE + i_new_desc_len;
@@ -2075,6 +2096,12 @@ static void NewSDT( output_t *p_output )
             } else {
                 /* Copy single descriptor */
                 int i_desc_len = DESC_HEADER_SIZE + desc_get_length( p_desc );
+                if ( i_total_desc_len + i_desc_len > SDTN_MAX_DESCLENGTH )
+                {
+                    msg_Warn(NULL, "SDT descriptor too long (%d), dropping",
+                             i_desc_len);
+                    break;
+                }
                 memcpy( p_new_desc, p_desc, i_desc_len );
                 p_new_desc += i_desc_len;
                 i_total_desc_len += i_desc_len;
@@ -2083,12 +2110,7 @@ static void NewSDT( output_t *p_output )
         sdtn_set_desclength( p_service, i_total_desc_len );
     }
 
-    p_service = sdt_get_service( p, 1 );
-    if ( p_service == NULL )
-        /* This shouldn't happen if the incoming SDT is valid */
-        sdt_set_length( p, 0 );
-    else
-        sdt_set_length( p, p_service - p - SDT_HEADER_SIZE );
+    sdt_set_length( p, SDT_SERVICE_SIZE + i_total_desc_len );
     psi_set_crc( p_output->p_sdt_section );
 }
 
